@@ -1,0 +1,1069 @@
+-- Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local MACLIB_URL = "https://raw.githubusercontent.com/sirsei/maclib/refs/heads/main/mainUI"
+local BLURRED_AVATAR_ASSET = "rbxassetid://18824089198"
+
+-- Load MacLib dari mainUI dengan fallback aman
+local function fetchSource(url)
+	if typeof(game.HttpGet) == "function" then
+		local ok, res = pcall(function()
+			return game:HttpGet(url, true)
+		end)
+		if ok and type(res) == "string" and #res > 0 then
+			return res
+		end
+	end
+
+	local reqFn = (syn and syn.request) or request or http_request or (http and http.request)
+	if type(reqFn) == "function" then
+		local ok, res = pcall(reqFn, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
+			return res.Body
+		end
+	end
+
+	return nil
+end
+
+local function compileLua(code)
+	local loader = loadstring or load
+	if type(loader) ~= "function" then
+		return nil, "loadstring/load tidak tersedia di executor ini."
+	end
+
+	local chunk, err = loader(code)
+	if type(chunk) == "function" then
+		return chunk, nil
+	end
+
+	if tostring(err):find("got <eof>") then
+		local patched = code
+		for i = 1, 10 do
+			patched = patched .. "\nend"
+			local retryChunk, retryErr = loader(patched)
+			if type(retryChunk) == "function" then
+				warn(("[MacLib] mainUI terpotong di EOF, menambahkan %d 'end' darurat."):format(i))
+				return retryChunk, nil
+			end
+			err = retryErr
+		end
+	end
+
+	return nil, err
+end
+
+local rawSource = fetchSource(MACLIB_URL)
+assert(rawSource, "[MacLib] Gagal mengambil kode dari URL: " .. MACLIB_URL)
+
+local chunk, compileErr = compileLua(rawSource)
+assert(type(chunk) == "function", "[MacLib] Gagal compile kode: " .. tostring(compileErr))
+
+local MacLib = chunk()
+assert(type(MacLib) == "table" and type(MacLib.Window) == "function", "[MacLib] Modul MacLib tidak mengembalikan tabel yang valid.")
+
+for _, name in ipairs({ "SeiScriptUI", "SeiScriptMacLib" }) do
+	local old = playerGui:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+end
+
+-- ==========================================
+-- PENGATURAN AUTOFARM, AUTO TRAINING, EQUIP BEST & KEYBIND
+-- ==========================================
+local autoFarmEnabled = false
+local autoTrainingEnabled = false
+local autoEquipBestEnabled = false
+local isWindowFocused = true
+local isMobileDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local minimizeKeybind = Enum.KeyCode.RightControl
+
+local THROW_COOLDOWN = 0.2
+local POST_THROW_FORCE_TP_SECONDS = 14.0
+local teleportDelay = 0.08
+local LOOP_WAIT = 0.05
+local TOP_ZONE_MAX_Y_SCALE = 0.02
+local STARTER_LOCK_FRAMES = 3
+
+local MAX_THROW_ENTRY_ATTEMPTS = 8
+local THROW_ENTRY_RETRY_DELAY = 0.14
+
+local TRAINING_POST_TP_WAIT = 0.25
+local TRAINING_SCAN_INTERVAL = 0.04
+local TRAINING_TAP_COOLDOWN = 0.08
+local EQUIP_BEST_INTERVAL = 5
+
+local lastThrowTime = 0
+local lastTrainingTapTime = 0
+local farmLoopRunning = false
+local trainingLoopRunning = false
+local equipBestLoopRunning = false
+local needsTrainingTeleport = false
+local cachedShotSequence = nil
+local lastRecordedLaunch = nil
+
+local function refreshInputMode()
+	isMobileDevice = UserInputService.TouchEnabled
+end
+
+-- ==========================================
+-- DETEKSI FOKUS WINDOW & ANTI-IDLE
+-- ==========================================
+local windowFocusedConn = UserInputService.WindowFocused:Connect(function()
+	isWindowFocused = true
+end)
+
+local windowFocusReleasedConn = UserInputService.WindowFocusReleased:Connect(function()
+	isWindowFocused = false
+end)
+
+local lastTouchChangedConn = UserInputService.LastInputTypeChanged:Connect(function()
+	refreshInputMode()
+end)
+
+local idledConn = player.Idled:Connect(function()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+end)
+
+-- ==========================================
+-- INTEGRASI SHOTSEQUENCE & ARENA STATE
+-- ==========================================
+local function isArenaBlocked()
+	if workspace:GetAttribute("ArenaShotBlock") == true and player:GetAttribute("ArenaOut") ~= true then
+		return true
+	end
+	if player:GetAttribute("InArena") ~= nil then
+		return true
+	end
+	return false
+end
+
+local function findShotSequenceModule()
+	if cachedShotSequence and type(cachedShotSequence) == "table" then
+		return cachedShotSequence
+	end
+
+	local searchRoots = { playerGui, player:FindFirstChild("PlayerScripts"), ReplicatedStorage }
+	for _, root in ipairs(searchRoots) do
+		if root then
+			local ok, found = pcall(function()
+				return root:FindFirstChild("ShotSequence", true)
+			end)
+			if ok and found and found:IsA("ModuleScript") then
+				local reqOk, mod = pcall(require, found)
+				if reqOk and type(mod) == "table" then
+					cachedShotSequence = mod
+					return mod
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function extractLaunchVector(tbl)
+	if type(tbl) ~= "table" then
+		return nil
+	end
+	if typeof(tbl.Launch) == "Vector3" then
+		return tbl.Launch
+	end
+	if typeof(tbl.Launch) == "CFrame" then
+		return tbl.Launch.Position
+	end
+	if type(tbl.State) == "table" then
+		if typeof(tbl.State.Launch) == "Vector3" then
+			return tbl.State.Launch
+		end
+		if typeof(tbl.State.Launch) == "CFrame" then
+			return tbl.State.Launch.Position
+		end
+	end
+	return nil
+end
+
+local function getActiveShotState()
+	local mod = findShotSequenceModule()
+	if not mod then
+		return false, nil
+	end
+
+	local seqLaunch = extractLaunchVector(mod)
+	if seqLaunch then
+		lastRecordedLaunch = seqLaunch
+	end
+
+	local live = mod.Live
+	if type(live) == "table" then
+		local liveLaunch = extractLaunchVector(live)
+		if liveLaunch then
+			lastRecordedLaunch = liveLaunch
+		end
+
+		local isRunning = (live.Done ~= true) and (live.Abort ~= true)
+		return isRunning, liveLaunch or seqLaunch or lastRecordedLaunch
+	end
+
+	return false, seqLaunch or lastRecordedLaunch
+end
+
+local function isShotRigActive()
+	local folderName = "ShotRig_" .. player.Name
+	local seqFolderName = "ShotSequence_" .. player.Name
+	return workspace:FindFirstChild(folderName) ~= nil or workspace:FindFirstChild(seqFolderName) ~= nil
+end
+
+local function shouldForceThrowAreaTeleport()
+	if not autoFarmEnabled or isArenaBlocked() then
+		return false
+	end
+	if lastThrowTime <= 0 then
+		return false
+	end
+	return (os.clock() - lastThrowTime) >= POST_THROW_FORCE_TP_SECONDS
+end
+
+local function canSafelyTeleportForFarm()
+	if not autoFarmEnabled then
+		return false
+	end
+	if isArenaBlocked() then
+		return false
+	end
+	if shouldForceThrowAreaTeleport() then
+		return true
+	end
+	local seqRunning = select(1, getActiveShotState())
+	if seqRunning or isShotRigActive() then
+		return false
+	end
+	return true
+end
+
+-- ==========================================
+-- TELEPORT STARTERAREA, TRAINING SPOT & SPIN WHEEL
+-- ==========================================
+local function getStarterAreaObject()
+	return workspace:FindFirstChild("StarterArea")
+end
+
+local function getTrainingRingObject()
+	local spot = workspace:FindFirstChild("TrainingSpotLocal")
+	return spot and spot:FindFirstChild("Ring")
+end
+
+local function getSpinWheelRingObject()
+	local spinWheel = workspace:FindFirstChild("SpinWheel")
+	return spinWheel and spinWheel:FindFirstChild("Ring")
+end
+
+local function resolvePartCFrame(partObj, hrp)
+	local halfHrpHeight = hrp and (hrp.Size.Y * 0.5) or 1
+	local topSurfacePos = partObj.CFrame:PointToWorldSpace(Vector3.new(0, partObj.Size.Y * 0.5, 0))
+	local _, yRot, _ = partObj.CFrame:ToOrientation()
+	return CFrame.new(topSurfacePos + Vector3.new(0, halfHrpHeight + 0.05, 0)) * CFrame.Angles(0, yRot, 0)
+end
+
+local function getStarterAreaCFrame(character, starterObj)
+	local _, launchPos = getActiveShotState()
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if typeof(launchPos) == "Vector3" then
+		local hip = 2
+		local hum = character and character:FindFirstChildOfClass("Humanoid")
+		if hum and hum.HipHeight > 0 then
+			hip = hum.HipHeight
+		end
+		local halfH = hrp and (hrp.Size.Y * 0.5) or 1
+		local standPos = Vector3.new(launchPos.X, launchPos.Y + hip + halfH + 0.1, launchPos.Z)
+		return CFrame.lookAt(standPos, standPos + Vector3.new(0, 0, -1))
+	end
+
+	if not starterObj then
+		return nil
+	end
+
+	if starterObj:IsA("BasePart") then
+		return resolvePartCFrame(starterObj, hrp)
+	end
+
+	if starterObj:IsA("Model") and starterObj.PrimaryPart then
+		return resolvePartCFrame(starterObj.PrimaryPart, hrp)
+	end
+
+	local crossLine = starterObj:FindFirstChild("CrossLine", true)
+	if crossLine and crossLine:IsA("BasePart") then
+		return resolvePartCFrame(crossLine, hrp)
+	end
+
+	for _, desc in ipairs(starterObj:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			return resolvePartCFrame(desc, hrp)
+		end
+	end
+
+	if starterObj:IsA("Model") then
+		local okPivot, pivotCf = pcall(function()
+			return starterObj:GetPivot()
+		end)
+		if okPivot and typeof(pivotCf) == "CFrame" then
+			local halfHrpHeight = hrp and (hrp.Size.Y * 0.5) or 1
+			local _, yRot, _ = pivotCf:ToOrientation()
+			return CFrame.new(pivotCf.Position + Vector3.new(0, halfHrpHeight + 0.05, 0)) * CFrame.Angles(0, yRot, 0)
+		end
+	end
+
+	return nil
+end
+
+local function getTargetCFrame(character, targetObj)
+	if not targetObj then
+		return nil
+	end
+
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	local halfHrpHeight = hrp and (hrp.Size.Y * 0.5) or 1
+
+	if targetObj:IsA("BasePart") then
+		return resolvePartCFrame(targetObj, hrp)
+	end
+
+	if targetObj:IsA("Model") then
+		if targetObj.PrimaryPart then
+			return resolvePartCFrame(targetObj.PrimaryPart, hrp)
+		end
+
+		local okPivot, pivotCf = pcall(function()
+			return targetObj:GetPivot()
+		end)
+		if okPivot and typeof(pivotCf) == "CFrame" then
+			local _, yRot, _ = pivotCf:ToOrientation()
+			return CFrame.new(pivotCf.Position + Vector3.new(0, halfHrpHeight + 0.1, 0)) * CFrame.Angles(0, yRot, 0)
+		end
+
+		local cf, size = targetObj:GetBoundingBox()
+		local topSurfacePos = cf:PointToWorldSpace(Vector3.new(0, size.Y * 0.5, 0))
+		local _, yRot, _ = cf:ToOrientation()
+		return CFrame.new(topSurfacePos + Vector3.new(0, halfHrpHeight + 0.1, 0)) * CFrame.Angles(0, yRot, 0)
+	end
+
+	for _, desc in ipairs(targetObj:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			return resolvePartCFrame(desc, hrp)
+		end
+	end
+
+	return nil
+end
+
+local function zeroCharacterVelocity(character)
+	if not character then
+		return
+	end
+	for _, part in ipairs(character:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+end
+
+local function applyCharacterCFrame(targetCFrame)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if not (character and humanoid and hrp and targetCFrame) then
+		return false
+	end
+
+	zeroCharacterVelocity(character)
+	character:PivotTo(targetCFrame)
+	hrp.CFrame = targetCFrame
+	zeroCharacterVelocity(character)
+
+	humanoid:ChangeState(Enum.HumanoidStateType.Landed)
+	return true
+end
+
+local function performCleanTeleport(targetObj)
+	local character = player.Character
+	local targetCFrame = getTargetCFrame(character, targetObj)
+	return applyCharacterCFrame(targetCFrame)
+end
+
+local function performStarterAreaTeleport(starterObj, forceTeleport)
+	if not forceTeleport and not canSafelyTeleportForFarm() then
+		return false
+	end
+	if not autoFarmEnabled or isArenaBlocked() then
+		return false
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local targetCFrame = getStarterAreaCFrame(character, starterObj)
+	if not applyCharacterCFrame(targetCFrame) then
+		return false
+	end
+
+	for _ = 1, STARTER_LOCK_FRAMES do
+		if not autoFarmEnabled or isArenaBlocked() then
+			break
+		end
+		if not forceTeleport and not canSafelyTeleportForFarm() then
+			break
+		end
+		RunService.Heartbeat:Wait()
+		local refreshedObj = getStarterAreaObject() or starterObj
+		local refreshedCf = getStarterAreaCFrame(player.Character, refreshedObj) or targetCFrame
+		applyCharacterCFrame(refreshedCf)
+	end
+
+	if humanoid and humanoid.Parent and autoFarmEnabled and not isArenaBlocked() then
+		humanoid:ChangeState(Enum.HumanoidStateType.Running)
+	end
+
+	return true
+end
+
+-- ==========================================
+-- AUTO PERFECT (SHOTFX.SAFE.DRAWMETER) - PC & MOBILE
+-- ==========================================
+local function isGuiChainVisible(guiObj)
+	local current = guiObj
+	while current and current ~= playerGui do
+		if current:IsA("ScreenGui") or current:IsA("BillboardGui") then
+			if not current.Enabled then
+				return false
+			end
+		elseif current:IsA("GuiObject") then
+			if not current.Visible then
+				return false
+			end
+		end
+		current = current.Parent
+	end
+	return true
+end
+
+local function findDrawMeterElements()
+	local shotFX = playerGui:FindFirstChild("ShotFX")
+	local safe = shotFX and shotFX:FindFirstChild("Safe")
+	local drawMeter = safe and safe:FindFirstChild("DrawMeter")
+
+	if not drawMeter or not drawMeter:IsA("GuiObject") or not isGuiChainVisible(drawMeter) then
+		return nil
+	end
+
+	local bar = drawMeter:FindFirstChild("Bar")
+	local marker = bar and bar:FindFirstChild("Marker")
+	if bar and marker then
+		return drawMeter, bar, marker
+	end
+
+	return nil
+end
+
+local function hasThrowIndicatorActive()
+	if findDrawMeterElements() ~= nil then
+		return true
+	end
+	if select(1, getActiveShotState()) or isShotRigActive() then
+		return true
+	end
+	return false
+end
+
+local function sendTapOrClickAt(x, y, holdDuration)
+	local waitSec = holdDuration or 0.02
+	refreshInputMode()
+
+	if isMobileDevice and typeof(VirtualInputManager.SendTouchEvent) == "function" then
+		local touchId = 1
+		local okBegin = pcall(function()
+			VirtualInputManager:SendTouchEvent(touchId, Enum.UserInputState.Begin.Value, x, y)
+		end)
+		if okBegin then
+			task.wait(waitSec)
+			pcall(function()
+				VirtualInputManager:SendTouchEvent(touchId, Enum.UserInputState.End.Value, x, y)
+			end)
+			return
+		end
+	end
+
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+	task.wait(waitSec)
+	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+end
+
+local function sendScreenClick()
+	local camera = workspace.CurrentCamera
+	local inset = GuiService:GetGuiInset()
+	local x, y
+
+	if isMobileDevice or not isWindowFocused then
+		if camera then
+			x = camera.ViewportSize.X * 0.5
+			y = camera.ViewportSize.Y * 0.5
+		else
+			x = 200
+			y = 200
+		end
+	else
+		local mousePos = UserInputService:GetMouseLocation()
+		x = mousePos.X
+		y = mousePos.Y - inset.Y
+	end
+
+	sendTapOrClickAt(x, y, 0.02)
+end
+
+local function tryAutoPerfect()
+	local drawMeter, _, marker = findDrawMeterElements()
+	if not drawMeter then
+		return false
+	end
+
+	local yScale = marker.Position.Y.Scale
+	if yScale <= TOP_ZONE_MAX_Y_SCALE then
+		local now = os.clock()
+		if (now - lastThrowTime) >= THROW_COOLDOWN then
+			lastThrowTime = now
+			pcall(sendScreenClick)
+			return true
+		end
+	end
+
+	return false
+end
+
+-- ==========================================
+-- AUTO TRAINING (TP RING -> TRAININGGUI.BONUS.TAPBONUS)
+-- ==========================================
+local function findVisibleTapBonusButtons()
+	local buttons = {}
+	local trainingGui = playerGui:FindFirstChild("TrainingGui")
+	if not trainingGui or not trainingGui:IsA("ScreenGui") or not trainingGui.Enabled then
+		return buttons
+	end
+
+	local bonusFolder = trainingGui:FindFirstChild("Bonus")
+	if not bonusFolder then
+		return buttons
+	end
+
+	for _, child in ipairs(bonusFolder:GetChildren()) do
+		if child.Name == "TapBonus" and child:IsA("GuiButton") and isGuiChainVisible(child) then
+			table.insert(buttons, child)
+		end
+	end
+
+	return buttons
+end
+
+local function fireButtonSignalOrClick(btn)
+	if typeof(firesignal) == "function" then
+		pcall(firesignal, btn.Activated)
+		pcall(firesignal, btn.MouseButton1Click)
+		return true
+	end
+
+	if typeof(getconnections) == "function" then
+		local fired = false
+		for _, signalName in ipairs({ "Activated", "MouseButton1Click" }) do
+			local ok, conns = pcall(getconnections, btn[signalName])
+			if ok and type(conns) == "table" then
+				for _, conn in ipairs(conns) do
+					if conn.Function then
+						pcall(conn.Function)
+						fired = true
+					end
+				end
+			end
+		end
+		if fired then
+			return true
+		end
+	end
+
+	local pos = btn.AbsolutePosition
+	local size = btn.AbsoluteSize
+	if size.X > 0 and size.Y > 0 then
+		local x = pos.X + (size.X * 0.5)
+		local y = pos.Y + (size.Y * 0.5)
+		local parentGui = btn:FindFirstAncestorOfClass("ScreenGui")
+		if parentGui and not parentGui.IgnoreGuiInset then
+			y = y + GuiService:GetGuiInset().Y
+		end
+
+		sendTapOrClickAt(x, y, 0.01)
+		return true
+	end
+
+	return false
+end
+
+local function startAutoTrainingLoop()
+	if trainingLoopRunning then
+		return
+	end
+	trainingLoopRunning = true
+	needsTrainingTeleport = true
+
+	task.spawn(function()
+		while autoTrainingEnabled do
+			if needsTrainingTeleport then
+				local ring = getTrainingRingObject()
+				local moved = false
+				if ring then
+					local ok, result = pcall(performCleanTeleport, ring)
+					moved = ok and result == true
+				end
+
+				if moved then
+					needsTrainingTeleport = false
+					task.wait(TRAINING_POST_TP_WAIT)
+				else
+					task.wait(0.4)
+					continue
+				end
+			end
+
+			local now = os.clock()
+			if (now - lastTrainingTapTime) >= TRAINING_TAP_COOLDOWN then
+				local buttons = findVisibleTapBonusButtons()
+				for _, btn in ipairs(buttons) do
+					if not autoTrainingEnabled then
+						break
+					end
+					if btn and btn.Parent then
+						lastTrainingTapTime = os.clock()
+						pcall(fireButtonSignalOrClick, btn)
+						break
+					end
+				end
+			end
+			task.wait(TRAINING_SCAN_INTERVAL)
+		end
+
+		needsTrainingTeleport = false
+		trainingLoopRunning = false
+	end)
+end
+
+-- ==========================================
+-- AUTO EQUIP BEST, SELL ALL & SPIN WHEEL
+-- ==========================================
+local function getEquipBestRemote()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local plot = remotes and remotes:FindFirstChild("Plot")
+	return plot and plot:FindFirstChild("EquipBest")
+end
+
+local function getSellAllRemote()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local plot = remotes and remotes:FindFirstChild("Plot")
+	return plot and plot:FindFirstChild("SellAll")
+end
+
+local window
+
+local function notifyUser(title, content)
+	if window and typeof(window.Notify) == "function" then
+		pcall(function()
+			window:Notify({
+				Title = title,
+				Description = content,
+				Lifetime = 2.5,
+			})
+		end)
+	end
+end
+
+local function triggerSellAllNow()
+	local sellAllRemote = getSellAllRemote()
+	if not sellAllRemote then
+		notifyUser("SeiScript", "Remote SellAll tidak ditemukan.")
+		return false
+	end
+
+	local ok, err = pcall(function()
+		sellAllRemote:InvokeServer()
+	end)
+
+	if ok then
+		notifyUser("SeiScript", "Sell All berhasil dijalankan.")
+		return true
+	end
+
+	notifyUser("SeiScript", "Gagal Sell All: " .. tostring(err))
+	return false
+end
+
+local function triggerSpinWheelTeleport()
+	local ring = getSpinWheelRingObject()
+	if not ring then
+		notifyUser("SeiScript", "workspace.SpinWheel.Ring tidak ditemukan.")
+		return false
+	end
+
+	local ok, moved = pcall(performCleanTeleport, ring)
+	if ok and moved then
+		notifyUser("SeiScript", "Teleport ke Spin Wheel.")
+		return true
+	end
+
+	notifyUser("SeiScript", "Gagal teleport ke Spin Wheel.")
+	return false
+end
+
+local function startAutoEquipBestLoop()
+	if equipBestLoopRunning then
+		return
+	end
+	equipBestLoopRunning = true
+
+	task.spawn(function()
+		local equipBestRemote = nil
+
+		while autoEquipBestEnabled do
+			if not equipBestRemote or not equipBestRemote.Parent then
+				equipBestRemote = getEquipBestRemote()
+			end
+
+			if equipBestRemote then
+				pcall(function()
+					equipBestRemote:InvokeServer()
+				end)
+			end
+
+			local nextRun = os.clock() + EQUIP_BEST_INTERVAL
+			while autoEquipBestEnabled and os.clock() < nextRun do
+				task.wait(0.25)
+			end
+		end
+
+		equipBestLoopRunning = false
+	end)
+end
+
+-- ==========================================
+-- LOOP AUTOFARM TERINTEGRASI SHOTSEQUENCE
+-- ==========================================
+local function startAutoFarmLoop()
+	if farmLoopRunning then
+		return
+	end
+	farmLoopRunning = true
+
+	task.spawn(function()
+		while autoFarmEnabled do
+			local forceTp = shouldForceThrowAreaTeleport()
+
+			while autoFarmEnabled and not canSafelyTeleportForFarm() do
+				if findDrawMeterElements() then
+					pcall(tryAutoPerfect)
+				end
+				forceTp = shouldForceThrowAreaTeleport()
+				if forceTp then
+					break
+				end
+				RunService.RenderStepped:Wait()
+			end
+
+			if not autoFarmEnabled then
+				break
+			end
+
+			-- 1. Paksa masuk/teleport ke area throw beberapa kali sampai indikator throw muncul
+			local starterArea = getStarterAreaObject()
+			local didForcedTp = false
+			if starterArea or lastRecordedLaunch then
+				for _ = 1, MAX_THROW_ENTRY_ATTEMPTS do
+					if not autoFarmEnabled or isArenaBlocked() then
+						break
+					end
+					if findDrawMeterElements() then
+						break
+					end
+
+					local okTp, moved = pcall(performStarterAreaTeleport, starterArea, true)
+					if okTp and moved and forceTp then
+						didForcedTp = true
+					end
+
+					if teleportDelay > 0 then
+						task.wait(teleportDelay)
+					end
+
+					local settleDeadline = os.clock() + THROW_ENTRY_RETRY_DELAY
+					while autoFarmEnabled and os.clock() < settleDeadline do
+						if findDrawMeterElements() then
+							break
+						end
+						RunService.RenderStepped:Wait()
+					end
+
+					if hasThrowIndicatorActive() then
+						break
+					end
+				end
+
+				if didForcedTp then
+					lastThrowTime = 0
+				end
+			end
+
+			-- 2. Tunggu & tap/klik saat marker masuk zona atas (maksimal 6 detik)
+			local deadline = os.clock() + 6.0
+			while autoFarmEnabled and os.clock() < deadline do
+				if findDrawMeterElements() and tryAutoPerfect() then
+					break
+				end
+				RunService.RenderStepped:Wait()
+			end
+
+			-- 3. Jeda singkat lalu ulang loop
+			if autoFarmEnabled then
+				task.wait(LOOP_WAIT)
+			end
+		end
+
+		farmLoopRunning = false
+	end)
+end
+
+-- ==========================================
+-- UNBLUR AVATAR
+-- ==========================================
+local function getPlayerAvatarImage()
+	local ok, thumb = pcall(function()
+		return Players:GetUserThumbnailAsync(
+			player.UserId,
+			Enum.ThumbnailType.HeadShot,
+			Enum.ThumbnailSize.Size420x420
+		)
+	end)
+	if ok and type(thumb) == "string" and #thumb > 0 then
+		return thumb
+	end
+	return ("rbxthumb://type=AvatarHeadShot&id=%d&w=420&h=420"):format(player.UserId)
+end
+
+local function unblurAvatarInGuis()
+	local clearAvatar = getPlayerAvatarImage()
+	local roots = { playerGui }
+
+	local coreGui = (cloneref and cloneref(game:GetService("CoreGui"))) or game:GetService("CoreGui")
+	if coreGui then
+		table.insert(roots, coreGui)
+	end
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			table.insert(roots, hui)
+		end
+	end
+
+	for _, root in ipairs(roots) do
+		local ok, desc = pcall(function()
+			return root:GetDescendants()
+		end)
+		if ok and type(desc) == "table" then
+			for _, obj in ipairs(desc) do
+				if (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and obj.Image == BLURRED_AVATAR_ASSET then
+					obj.Image = clearAvatar
+					if obj.ImageTransparency > 0.25 then
+						obj.ImageTransparency = 0
+					end
+				end
+			end
+		end
+	end
+end
+
+-- ==========================================
+-- PEMBUATAN UI MACLIB (SEISCRIPT)
+-- ==========================================
+window = MacLib:Window({
+	Title = "SeiScript",
+	Subtitle = "StarterArea AutoFarm & Training",
+	Size = UDim2.fromOffset(520, 360),
+	DragStyle = 1,
+	DisabledWindowControls = false,
+	ShowUserInfo = true,
+	MinimizeKeybind = minimizeKeybind,
+	AcrylicBlur = true,
+})
+
+task.defer(unblurAvatarInGuis)
+task.delay(0.3, unblurAvatarInGuis)
+
+local mainTabGroup = window:TabGroup()
+local mainTab = mainTabGroup:Tab({
+	Name = "Main",
+	Image = "",
+	default = true,
+})
+
+local farmSection = mainTab:Section({
+	Side = "Left",
+})
+
+farmSection:Header({
+	Name = "Automation",
+})
+
+farmSection:Toggle({
+	Name = "Auto Farm",
+	Default = false,
+	Callback = function(value)
+		autoFarmEnabled = value
+		if value then
+			startAutoFarmLoop()
+		end
+	end,
+}, "AutoFarmToggle")
+
+farmSection:Slider({
+	Name = "Teleport Delay",
+	Default = teleportDelay,
+	Minimum = 0.05,
+	Maximum = 2,
+	Precision = 2,
+	Callback = function(value)
+		teleportDelay = tonumber(value) or 0.08
+	end,
+}, "TeleportDelaySlider")
+
+farmSection:Toggle({
+	Name = "Auto Training",
+	Default = false,
+	Callback = function(value)
+		autoTrainingEnabled = value
+		needsTrainingTeleport = value
+		if value then
+			startAutoTrainingLoop()
+		end
+	end,
+}, "AutoTrainingToggle")
+
+farmSection:Toggle({
+	Name = "Auto Equip Best",
+	Default = false,
+	Callback = function(value)
+		autoEquipBestEnabled = value
+		if value then
+			startAutoEquipBestLoop()
+		end
+	end,
+}, "AutoEquipBestToggle")
+
+farmSection:Button({
+	Name = "Sell All Now",
+	Callback = function()
+		task.spawn(triggerSellAllNow)
+	end,
+}, "SellAllNowButton")
+
+farmSection:Button({
+	Name = "Spin Wheel",
+	Callback = function()
+		task.spawn(triggerSpinWheelTeleport)
+	end,
+}, "SpinWheelButton")
+
+farmSection:Divider()
+
+farmSection:Label({
+	Text = "Top zone 0.08 | Retry TP area throw aktif.",
+})
+
+-- ==========================================
+-- TAB MISC: PENGATURAN KEYBIND MINIMIZE
+-- ==========================================
+local miscTab = mainTabGroup:Tab({
+	Name = "Misc",
+	Image = "",
+	default = false,
+})
+
+local miscSection = miscTab:Section({
+	Side = "Left",
+})
+
+miscSection:Header({
+	Name = "Keybind & UI",
+})
+
+local function applyMinimizeKeybind(newKey)
+	if typeof(newKey) ~= "EnumItem" or newKey.EnumType ~= Enum.KeyCode then
+		return
+	end
+	if newKey == Enum.KeyCode.Unknown or newKey == window:GetMinimizeKeybind() then
+		return
+	end
+
+	if window:SetMinimizeKeybind(newKey) then
+		minimizeKeybind = newKey
+		notifyUser("SeiScript", "Keybind minimize diubah ke: " .. newKey.Name)
+	end
+end
+
+miscSection:Keybind({
+	Name = "Minimize Keybind",
+	Default = minimizeKeybind,
+	onBinded = applyMinimizeKeybind,
+}, "MinimizeKeybind")
+
+local charAddedConn = player.CharacterAdded:Connect(function()
+	if autoTrainingEnabled then
+		needsTrainingTeleport = true
+	end
+	unblurAvatarInGuis()
+end)
+
+window:OnClose(function()
+	autoFarmEnabled = false
+	autoTrainingEnabled = false
+	autoEquipBestEnabled = false
+	needsTrainingTeleport = false
+	if windowFocusedConn then
+		windowFocusedConn:Disconnect()
+		windowFocusedConn = nil
+	end
+	if windowFocusReleasedConn then
+		windowFocusReleasedConn:Disconnect()
+		windowFocusReleasedConn = nil
+	end
+	if lastTouchChangedConn then
+		lastTouchChangedConn:Disconnect()
+		lastTouchChangedConn = nil
+	end
+	if charAddedConn then
+		charAddedConn:Disconnect()
+		charAddedConn = nil
+	end
+	if idledConn then
+		idledConn:Disconnect()
+		idledConn = nil
+	end
+end)
+
+mainTab:Select()
