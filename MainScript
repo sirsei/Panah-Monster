@@ -89,7 +89,7 @@ local isMobileDevice = UserInputService.TouchEnabled and not UserInputService.Ke
 local minimizeKeybind = Enum.KeyCode.RightControl
 
 local THROW_COOLDOWN = 0.2
-local POST_THROW_FORCE_TP_SECONDS = 14.0
+local postThrowForceTpSeconds = 14.0
 local teleportDelay = 0.08
 local LOOP_WAIT = 0.05
 local TOP_ZONE_MAX_Y_SCALE = 0.02
@@ -234,7 +234,7 @@ local function shouldForceThrowAreaTeleport()
 	if lastThrowTime <= 0 then
 		return false
 	end
-	return (os.clock() - lastThrowTime) >= POST_THROW_FORCE_TP_SECONDS
+	return (os.clock() - lastThrowTime) >= postThrowForceTpSeconds
 end
 
 local function canSafelyTeleportForFarm()
@@ -952,6 +952,17 @@ farmSection:Slider({
 	end,
 }, "TeleportDelaySlider")
 
+farmSection:Slider({
+	Name = "Force TP Delay (s)",
+	Default = postThrowForceTpSeconds,
+	Minimum = 5,
+	Maximum = 30,
+	Precision = 1,
+	Callback = function(value)
+		postThrowForceTpSeconds = tonumber(value) or 14.0
+	end,
+}, "ForceTpDelaySlider")
+
 farmSection:Toggle({
 	Name = "Auto Training",
 	Default = false,
@@ -992,7 +1003,7 @@ farmSection:Button({
 farmSection:Divider()
 
 farmSection:Label({
-	Text = "Top zone 0.08 | Retry TP area throw aktif.",
+	Text = "Top zone 0.02 | Retry TP area throw aktif.",
 })
 
 -- ==========================================
