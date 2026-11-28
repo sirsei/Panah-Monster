@@ -88,7 +88,7 @@ local isWindowFocused = true
 local isMobileDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
 local minimizeKeybind = Enum.KeyCode.RightControl
 
-local THROW_COOLDOWN = 0.2
+local THROW_COOLDOWN = 0.12
 local postThrowForceTpSeconds = 14.0
 local teleportDelay = 0.08
 local LOOP_WAIT = 0.05
@@ -99,8 +99,8 @@ local MAX_THROW_ENTRY_ATTEMPTS = 8
 local THROW_ENTRY_RETRY_DELAY = 0.14
 
 local TRAINING_POST_TP_WAIT = 0.25
-local TRAINING_SCAN_INTERVAL = 0.04
-local TRAINING_TAP_COOLDOWN = 0.08
+local TRAINING_SCAN_INTERVAL = 0.03
+local TRAINING_TAP_COOLDOWN = 0.05
 local EQUIP_BEST_INTERVAL = 5
 
 local lastThrowTime = 0
@@ -490,9 +490,10 @@ local function hasThrowIndicatorActive()
 end
 
 local function sendTapOrClickAt(x, y, holdDuration)
-	local waitSec = holdDuration or 0.02
+	local waitSec = holdDuration or 0.035
 	refreshInputMode()
 
+	local touchSent = false
 	if isMobileDevice and typeof(VirtualInputManager.SendTouchEvent) == "function" then
 		local touchId = 1
 		local okBegin = pcall(function()
@@ -503,35 +504,71 @@ local function sendTapOrClickAt(x, y, holdDuration)
 			pcall(function()
 				VirtualInputManager:SendTouchEvent(touchId, Enum.UserInputState.End.Value, x, y)
 			end)
-			return
+			touchSent = true
 		end
 	end
 
-	VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
-	task.wait(waitSec)
-	VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+	if not touchSent then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+		end)
+		task.wait(waitSec)
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+		end)
+	end
 end
 
-local function sendScreenClick()
+local function isPointOverVisibleGui(x, y)
+	local ok, guis = pcall(function()
+		return playerGui:GetGuiObjectsAtPosition(x, y)
+	end)
+	if ok and type(guis) == "table" then
+		for _, g in ipairs(guis) do
+			if g:IsA("GuiObject") and isGuiChainVisible(g) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function findSafeClickPoint()
 	local camera = workspace.CurrentCamera
 	local inset = GuiService:GetGuiInset()
-	local x, y
 
-	if isMobileDevice or not isWindowFocused then
-		if camera then
-			x = camera.ViewportSize.X * 0.5
-			y = camera.ViewportSize.Y * 0.5
-		else
-			x = 200
-			y = 200
-		end
-	else
+	if not isMobileDevice and isWindowFocused then
 		local mousePos = UserInputService:GetMouseLocation()
-		x = mousePos.X
-		y = mousePos.Y - inset.Y
+		local mx = mousePos.X
+		local my = mousePos.Y - inset.Y
+		if mx > 0 and my > 0 and not isPointOverVisibleGui(mx, my) then
+			return mx, my
+		end
 	end
 
-	sendTapOrClickAt(x, y, 0.02)
+	if camera then
+		local vw, vh = camera.ViewportSize.X, camera.ViewportSize.Y
+		local candidates = {
+			{ vw * 0.5, vh * 0.5 },
+			{ vw * 0.5, vh * 0.65 },
+			{ vw * 0.5, vh * 0.35 },
+			{ vw * 0.7, vh * 0.5 },
+			{ vw * 0.3, vh * 0.5 },
+		}
+		for _, pt in ipairs(candidates) do
+			if not isPointOverVisibleGui(pt[1], pt[2]) then
+				return pt[1], pt[2]
+			end
+		end
+		return vw * 0.5, vh * 0.5
+	end
+
+	return 200, 200
+end
+
+local function sendThrowClick()
+	local x, y = findSafeClickPoint()
+	sendTapOrClickAt(x, y, 0.045)
 end
 
 local function tryAutoPerfect()
@@ -545,7 +582,7 @@ local function tryAutoPerfect()
 		local now = os.clock()
 		if (now - lastThrowTime) >= THROW_COOLDOWN then
 			lastThrowTime = now
-			pcall(sendScreenClick)
+			pcall(sendThrowClick)
 			return true
 		end
 	end
@@ -578,27 +615,25 @@ local function findVisibleTapBonusButtons()
 end
 
 local function fireButtonSignalOrClick(btn)
+	local triggered = false
+
 	if typeof(firesignal) == "function" then
 		pcall(firesignal, btn.Activated)
 		pcall(firesignal, btn.MouseButton1Click)
-		return true
+		triggered = true
 	end
 
 	if typeof(getconnections) == "function" then
-		local fired = false
 		for _, signalName in ipairs({ "Activated", "MouseButton1Click" }) do
 			local ok, conns = pcall(getconnections, btn[signalName])
 			if ok and type(conns) == "table" then
 				for _, conn in ipairs(conns) do
 					if conn.Function then
 						pcall(conn.Function)
-						fired = true
+						triggered = true
 					end
 				end
 			end
-		end
-		if fired then
-			return true
 		end
 	end
 
@@ -612,11 +647,11 @@ local function fireButtonSignalOrClick(btn)
 			y = y + GuiService:GetGuiInset().Y
 		end
 
-		sendTapOrClickAt(x, y, 0.01)
+		sendTapOrClickAt(x, y, 0.035)
 		return true
 	end
 
-	return false
+	return triggered
 end
 
 local function startAutoTrainingLoop()
@@ -904,7 +939,7 @@ end
 window = MacLib:Window({
 	Title = "SeiScript",
 	Subtitle = "StarterArea AutoFarm & Training",
-	Size = UDim2.fromOffset(520, 360),
+	Size = UDim2.fromOffset(520, 420),
 	DragStyle = 1,
 	DisabledWindowControls = false,
 	ShowUserInfo = true,
@@ -953,11 +988,11 @@ farmSection:Slider({
 }, "TeleportDelaySlider")
 
 farmSection:Slider({
-	Name = "Force TP Delay (s)",
+	Name = "Force TP Delay",
 	Default = postThrowForceTpSeconds,
 	Minimum = 5,
 	Maximum = 30,
-	Precision = 1,
+	Precision = 0,
 	Callback = function(value)
 		postThrowForceTpSeconds = tonumber(value) or 14.0
 	end,
